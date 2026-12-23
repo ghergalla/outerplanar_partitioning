@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "outerplanar-partitioning"
+version = "0.1.0"
+description = "Implementation of Daniel Gonçalves's 2005 edge partition of planar graphs into two outerplanar subgraphs, with interactive planar visualization and adversarial testing."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "networkx>=3.2",
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+opd = "opd.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
