@@ -1,5 +1,7 @@
 # Outerplanar Partitioning (`outerplanar_partitioning`)
 
+**Live Interactive Visualizer:** https://ghergalla.github.io/outerplanar_partitioning/
+
 A faithful Python implementation of **Daniel Gonçalves's 2005 proof** (*"Edge Partition of Planar Graphs into Two Outerplanar Graphs"*, STOC 2005; extended JCTB preprint 2008) proving the Chartrand–Geller–Hedetniemi conjecture (1971):
 
 > **Theorem (Gonçalves, 2005).** Every planar graph $G = (V, E)$ admits a bipartition of its edge set $E = A \sqcup B$ such that both induced subgraphs $G[A]$ and $G[B]$ are **outerplanar**. Moreover, every planar triangulation $T$ decomposes into two **Chordal Outerplanar Graphs (COGs)**, and every 4-connected triangulation admits an **S-free Hamiltonian** bipartition into two COGs.

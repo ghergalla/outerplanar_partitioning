@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Outerplanar Partitioning — Daniel Gonçalves (2005) Proof &amp; Adversarial Visualizer</title>
+  <meta name="description" content="Interactive crossing-free planar graph visualizer, exact Python implementation of Daniel Gonçalves's 2005 outerplanar edge partition proof, and adversarial counterexample hunter." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,3 29,26 3,26' fill='none' stroke='%230e6f7a' stroke-width='2.5'/%3E%3Cline x1='16' y1='3' x2='16' y2='26' stroke='%23c74a2f' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='3' r='3' fill='%23181d24'/%3E%3Ccircle cx='29' cy='26' r='3' fill='%23181d24'/%3E%3Ccircle cx='3' cy='26' r='3' fill='%23181d24'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Outerplanar Partitioning (Gonçalves 2005)</h1>
+      <div class="brand-sub">Edge bipartition E = A ∪ B of planar graphs into two outerplanar subgraphs G[A], G[B]</div>
+    </div>
+
+    <nav class="nav-tabs" role="tablist" aria-label="Workspace sections">
+      <button id="tab-explorer" class="nav-tab active" data-view="view-explorer" type="button">Visualizer &amp; Demos</button>
+      <button id="tab-custom" class="nav-tab" data-view="view-custom" type="button">Generate / Custom Graph</button>
+      <button id="tab-adversarial" class="nav-tab" data-view="view-adversarial" type="button">Adversarial Hunter</button>
+    </nav>
+
+    <div class="header-status">
+      <span id="verification-badge" class="status-chip ok">Verified OPD ✓</span>
+      <span id="backend-badge" class="status-chip">Static Demos</span>
+    </div>
+  </header>
+
+  <!-- ======================================================================
+       VIEW 1: EXPLORER & INTERACTIVE 4-PANEL VISUALIZER
+       ====================================================================== -->
+  <main id="view-explorer" class="view-section active">
+    <div class="explorer-layout">
+      <aside class="sidebar">
+        <section class="panel">
+          <h3 class="panel-title">Planar Graph Demo</h3>
+          <label class="field-label" for="demo-select">Select a planar graph or Delaunay demo</label>
+          <select id="demo-select"></select>
+          <p id="demo-description" class="demo-desc"></p>
+
+          <div class="metric-strip">
+            <div class="metric-box">
+              <div class="m-label">Vertices |V|</div>
+              <div id="metric-v" class="m-val">—</div>
+            </div>
+            <div class="metric-box">
+              <div class="m-label">Edges |E|</div>
+              <div id="metric-e" class="m-val">—</div>
+            </div>
+            <div class="metric-box accent-a">
+              <div class="m-label">Subgraph G[A]</div>
+              <div id="metric-a" class="m-val">—</div>
+            </div>
+            <div class="metric-box accent-b">
+              <div class="m-label">Subgraph G[B]</div>
+              <div id="metric-b" class="m-val">—</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h3 class="panel-title">Display &amp; Interaction</h3>
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span>Show vertex labels</span>
+              <input id="opt-labels" type="checkbox" checked />
+            </label>
+            <label class="toggle-row">
+              <span>Show triangulation edges</span>
+              <input id="opt-dummy" type="checkbox" />
+            </label>
+            <label class="toggle-row">
+              <span>Highlight Hamiltonian cycle</span>
+              <input id="opt-ham" type="checkbox" checked />
+            </label>
+            <label class="toggle-row">
+              <span>Sync node drag across planar views</span>
+              <input id="opt-sync" type="checkbox" checked />
+            </label>
+          </div>
+
+          <div style="margin-top: 12px; display: flex; gap: 8px;">
+            <button id="btn-reset-all" class="btn btn-sm btn-reset" type="button" disabled style="flex: 1;">
+              ↺ Reset All Layouts
+            </button>
+          </div>
+
+          <div class="legend-items">
+            <div class="legend-item"><span class="swatch orig"></span> Original planar graph edges E(G)</div>
+            <div class="legend-item"><span class="swatch a"></span> Subgraph A (outerplanar / COG)</div>
+            <div class="legend-item"><span class="swatch b"></span> Subgraph B (outerplanar / COG)</div>
+            <div class="legend-item"><span class="swatch ham"></span> Hamiltonian cycle (4-connected T)</div>
+            <div class="legend-item"><span class="swatch dummy"></span> Dummy triangulation edges E(T) \ E(G)</div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h3 class="panel-title">Gonçalves Proof Trace</h3>
+          <div id="trace-meta" class="trace-meta"></div>
+          <div id="trace-bars" class="trace-bars"></div>
+          <div class="trace-log-toggle">
+            <button id="btn-toggle-log" class="btn btn-sm" type="button">Show Inductive Step Log</button>
+            <div id="trace-log" class="trace-log"></div>
+          </div>
+        </section>
+      </aside>
+
+      <section class="graph-grid" aria-label="Graph visualizations">
+        <!-- Panel 1: Original Planar Graph G -->
+        <article class="graph-card" data-panel="orig">
+          <div class="graph-card-header">
+            <div class="graph-card-heading">
+              <h2>Original Planar Graph G</h2>
+              <span id="badge-orig" class="graph-badge">Planar</span>
+            </div>
+            <div class="graph-card-actions">
+              <button id="reset-orig" class="btn btn-sm btn-reset" data-reset="orig" type="button" disabled>↺ Reset</button>
+              <button id="popout-orig" class="btn btn-sm btn-popout" data-popout="orig" type="button">⤢ Pop Out</button>
+            </div>
+          </div>
+          <div class="graph-stage" id="stage-orig">
+            <svg class="graph-svg" id="svg-orig" viewBox="-1.18 -1.18 2.36 2.36"></svg>
+          </div>
+          <div class="graph-footer">
+            <span id="info-orig">Drag any vertex to inspect (arrow cursor)</span>
+            <span id="cross-orig" class="crossing-tag clean">0 crossings</span>
+          </div>
+        </article>
+
+        <!-- Panel 2: Combined OPD Overlay -->
+        <article class="graph-card" data-panel="opd">
+          <div class="graph-card-header">
+            <div class="graph-card-heading">
+              <h2>OPD Bipartition G[A] ∪ G[B]</h2>
+              <span id="badge-opd" class="graph-badge">A ⊔ B = E</span>
+            </div>
+            <div class="graph-card-actions">
+              <button id="reset-opd" class="btn btn-sm btn-reset" data-reset="opd" type="button" disabled>↺ Reset</button>
+              <button id="popout-opd" class="btn btn-sm btn-popout" data-popout="opd" type="button">⤢ Pop Out</button>
+            </div>
+          </div>
+          <div class="graph-stage" id="stage-opd">
+            <svg class="graph-svg" id="svg-opd" viewBox="-1.18 -1.18 2.36 2.36"></svg>
+          </div>
+          <div class="graph-footer">
+            <span id="info-opd">Teal = A, Vermilion = B</span>
+            <span id="cross-opd" class="crossing-tag clean">0 crossings</span>
+          </div>
+        </article>
+
+        <!-- Panel 3: Subgraph G[A] -->
+        <article class="graph-card" data-panel="subA">
+          <div class="graph-card-header">
+            <div class="graph-card-heading">
+              <h2>Subgraph G[A]</h2>
+              <span id="badge-subA" class="graph-badge badge-a">Outerplanar ✓</span>
+            </div>
+            <div class="graph-card-actions">
+              <div class="layout-segmented" role="group" aria-label="G[A] embedding mode">
+                <button id="mode-subA-planar" class="active" data-sub-mode="subA:planar" type="button">Planar</button>
+                <button id="mode-subA-outer" data-sub-mode="subA:outer" type="button">Outerplanar</button>
+              </div>
+              <button id="reset-subA" class="btn btn-sm btn-reset" data-reset="subA" type="button" disabled>↺ Reset</button>
+              <button id="popout-subA" class="btn btn-sm btn-popout" data-popout="subA" type="button">⤢ Pop Out</button>
+            </div>
+          </div>
+          <div class="graph-stage" id="stage-subA">
+            <svg class="graph-svg" id="svg-subA" viewBox="-1.18 -1.18 2.36 2.36"></svg>
+          </div>
+          <div class="graph-footer">
+            <span id="info-subA">Switch to Outerplanar to place all vertices on outer circle</span>
+            <span id="cross-subA" class="crossing-tag clean">0 crossings</span>
+          </div>
+        </article>
+
+        <!-- Panel 4: Subgraph G[B] -->
+        <article class="graph-card" data-panel="subB">
+          <div class="graph-card-header">
+            <div class="graph-card-heading">
+              <h2>Subgraph G[B]</h2>
+              <span id="badge-subB" class="graph-badge badge-b">Outerplanar ✓</span>
+            </div>
+            <div class="graph-card-actions">
+              <div class="layout-segmented" role="group" aria-label="G[B] embedding mode">
+                <button id="mode-subB-planar" class="active" data-sub-mode="subB:planar" type="button">Planar</button>
+                <button id="mode-subB-outer" data-sub-mode="subB:outer" type="button">Outerplanar</button>
+              </div>
+              <button id="reset-subB" class="btn btn-sm btn-reset" data-reset="subB" type="button" disabled>↺ Reset</button>
+              <button id="popout-subB" class="btn btn-sm btn-popout" data-popout="subB" type="button">⤢ Pop Out</button>
+            </div>
+          </div>
+          <div class="graph-stage" id="stage-subB">
+            <svg class="graph-svg" id="svg-subB" viewBox="-1.18 -1.18 2.36 2.36"></svg>
+          </div>
+          <div class="graph-footer">
+            <span id="info-subB">Switch to Outerplanar to place all vertices on outer circle</span>
+            <span id="cross-subB" class="crossing-tag clean">0 crossings</span>
+          </div>
+        </article>
+      </section>
+    </div>
+  </main>
+
+  <!-- ======================================================================
+       VIEW 2: LIVE GENERATOR & CUSTOM PLANAR GRAPH SPECIFICATION
+       ====================================================================== -->
+  <section id="view-custom" class="view-section">
+    <div id="custom-offline-notice" class="notice-box" style="display: none;">
+      Live custom decomposition requires the local Python backend. Run <code>PYTHONPATH=src python3 -m opd.cli serve</code> and open the served URL to decompose arbitrary planar graphs and generate fresh Delaunay triangulations on demand.
+    </div>
+
+    <div class="two-col">
+      <div class="panel">
+        <h3 class="panel-title">Generate Fresh Planar Graph</h3>
+        <div class="form-grid">
+          <div>
+            <label class="field-label" for="gen-family">Graph Family</label>
+            <select id="gen-family">
+              <option value="delaunay">Delaunay Triangulation</option>
+              <option value="apollonian">Apollonian Network (Planar 3-Tree)</option>
+              <option value="antiprism">4-Connected Stacked Antiprism</option>
+              <option value="stellated_ico">Stellated / Double-Stellated Icosahedron</option>
+              <option value="hybrid">Hybrid 4-Conn + Nested Pockets</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="gen-dist">Point Distribution / Mode</label>
+            <select id="gen-dist">
+              <option value="uniform">Uniform Random</option>
+              <option value="clustered">Clustered Bottlenecks</option>
+              <option value="concentric">Concentric Perturbed Rings</option>
+              <option value="spiral">Golden Fermat Spiral</option>
+              <option value="annulus_hub">Annulus + Inner Hubs</option>
+              <option value="grid_jittered">Jittered Triangular Lattice</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="gen-n">Vertices (4–80)</label>
+            <input id="gen-n" type="number" min="4" max="80" value="44" />
+          </div>
+          <div>
+            <label class="field-label" for="gen-seed">Random Seed</label>
+            <input id="gen-seed" type="number" value="2025" />
+          </div>
+        </div>
+        <label class="toggle-row" style="max-width: 300px;">
+          <span>Enclose Delaunay in outer bounding triangle</span>
+          <input id="gen-bbox" type="checkbox" />
+        </label>
+        <div class="form-actions">
+          <button id="btn-generate" class="btn btn-primary" type="button">Generate &amp; Run Gonçalves OPD</button>
+          <button id="btn-random-seed" class="btn" type="button">🎲 Randomize Seed</button>
+          <span id="gen-status" style="font-size: 12px; color: var(--ink-secondary);"></span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3 class="panel-title">Decompose Custom Planar Graph Specification</h3>
+        <label class="field-label" for="custom-name">Graph Name</label>
+        <input id="custom-name" type="text" value="Custom Octahedron + Subdivision" style="margin-bottom: 10px;" />
+        <label class="field-label" for="custom-edges">Edge List (one <code>u v</code> pair per line, or JSON <code>{"edges": [[u,v], ...]}</code>)</label>
+        <textarea id="custom-edges" rows="10">0 1
+0 2
+0 3
+0 4
+5 1
+5 2
+5 3
+5 4
+1 2
+2 3
+3 4
+4 1
+6 0
+6 1
+6 2</textarea>
+        <div class="form-actions">
+          <label class="toggle-row" style="gap: 6px;">
+            <input id="custom-audit" type="checkbox" checked />
+            <span style="font-size: 12.5px;">Full step-by-step Property 13/14/17 audit</span>
+          </label>
+          <button id="btn-decompose-custom" class="btn btn-primary" type="button">Run Gonçalves OPD</button>
+          <span id="custom-status" style="font-size: 12px; color: var(--ink-secondary);"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================================================================
+       VIEW 3: ADVERSARIAL COUNTEREXAMPLE HUNTER
+       ====================================================================== -->
+  <section id="view-adversarial" class="view-section">
+    <div id="adv-verdict" class="verdict-banner">
+      <div>
+        <h3 id="adv-verdict-title">No Counterexample Found — Gonçalves 2005 Held Across All Tests</h3>
+        <p id="adv-verdict-sub">All mutated planar graphs up to 60 vertices decomposed into two verified outerplanar subgraphs (COGs on triangulations).</p>
+      </div>
+      <button id="btn-view-champion" class="btn btn-primary" type="button">Inspect Hardest Graph in Visualizer →</button>
+    </div>
+
+    <div class="stats-row">
+      <div class="stat-card">
+        <div class="s-label">Graphs Verified</div>
+        <div id="adv-stat-graphs" class="s-val">—</div>
+        <div id="adv-stat-subgraphs" class="s-sub">Triangulations + subgraphs</div>
+      </div>
+      <div class="stat-card">
+        <div class="s-label">Planar Mutations</div>
+        <div id="adv-stat-muts" class="s-val">—</div>
+        <div class="s-sub">2-2 flips, 1-3, 2-4, 3-1, reroots</div>
+      </div>
+      <div class="stat-card">
+        <div class="s-label">Proof Branch Coverage</div>
+        <div id="adv-stat-branches" class="s-val">—</div>
+        <div class="s-sub">All Gonçalves induction cases</div>
+      </div>
+      <div class="stat-card">
+        <div class="s-label">Max Vertices Tested</div>
+        <div id="adv-stat-maxn" class="s-val">—</div>
+        <div id="adv-stat-time" class="s-sub">Elapsed time</div>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="panel">
+        <h3 class="panel-title">Gonçalves Proof Branch Coverage</h3>
+        <div id="adv-branch-bars" class="trace-bars"></div>
+
+        <h3 class="panel-title" style="margin-top: 20px;">Mutation Operator Mix</h3>
+        <div id="adv-mut-bars" class="trace-bars"></div>
+      </div>
+
+      <div class="panel">
+        <h3 class="panel-title">Launch Live Adversarial Campaign</h3>
+        <div id="adv-offline-notice" class="notice-box" style="display: none;">
+          Showing precomputed adversarial campaign results. Start the Python server (<code>PYTHONPATH=src python3 -m opd.cli serve</code>) to launch fresh live adversarial campaigns directly from this panel.
+        </div>
+        <div class="form-grid">
+          <div>
+            <label class="field-label" for="adv-iters">Iterations (5–1000)</label>
+            <input id="adv-iters" type="number" min="5" max="1000" value="150" />
+          </div>
+          <div>
+            <label class="field-label" for="adv-max-nodes">Max Nodes (up to 70)</label>
+            <input id="adv-max-nodes" type="number" min="10" max="70" value="60" />
+          </div>
+          <div>
+            <label class="field-label" for="adv-seed">Seed</label>
+            <input id="adv-seed" type="number" value="2025" />
+          </div>
+          <div>
+            <label class="field-label" for="adv-audit-every">Full Audit Every N Iters</label>
+            <input id="adv-audit-every" type="number" min="0" max="200" value="30" />
+          </div>
+        </div>
+        <div class="form-actions">
+          <button id="btn-run-adv" class="btn btn-primary" type="button">Run Adversarial Search</button>
+          <span id="adv-run-status" style="font-size: 12px; color: var(--ink-secondary);"></span>
+        </div>
+
+        <h3 class="panel-title" style="margin-top: 20px;">Hardest Graphs Discovered</h3>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Graph</th>
+              <th>|V|</th>
+              <th>Depth</th>
+              <th>Sep-3</th>
+              <th>Adj Path</th>
+              <th>Score</th>
+            </tr>
+          </thead>
+          <tbody id="adv-hardest-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================================================================
+       POP-OUT FULL-VIEWPORT EXPLORATION MODAL
+       ====================================================================== -->
+  <div id="popout-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h2 id="modal-title">Graph Explorer</h2>
+          <span id="modal-badge" class="graph-badge"></span>
+        </div>
+        <div class="modal-toolbar">
+          <div id="modal-sub-mode" class="layout-segmented" style="display: none;">
+            <button id="modal-mode-planar" type="button">Planar</button>
+            <button id="modal-mode-outer" type="button">Outerplanar</button>
+          </div>
+          <button id="modal-zoom-in" class="btn btn-sm" type="button" title="Zoom In">+ Zoom</button>
+          <button id="modal-zoom-out" class="btn btn-sm" type="button" title="Zoom Out">− Zoom</button>
+          <button id="modal-zoom-fit" class="btn btn-sm" type="button" title="Reset Zoom &amp; Pan">Fit View</button>
+          <button id="modal-reset" class="btn btn-sm btn-reset" type="button" disabled>↺ Reset Layout</button>
+          <button id="modal-close" class="btn btn-sm btn-primary" type="button">✕ Close</button>
+        </div>
+      </div>
+
+      <div class="modal-stage graph-stage" id="modal-stage">
+        <svg class="graph-svg" id="svg-modal" viewBox="-1.18 -1.18 2.36 2.36"></svg>
+        <div class="modal-inspector" id="modal-inspector">
+          Hover a vertex to inspect<br />incident A &amp; B edges
+        </div>
+        <div class="modal-hint">
+          Drag nodes with arrow cursor · Drag background to pan · Scroll to zoom · Esc to close
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <span id="modal-status-left">Default crossing-free planar layout</span>
+        <span id="modal-crossings" class="crossing-tag clean">0 crossings</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Preloaded demos script so file:// works without CORS or backend -->
+  <script src="demos_data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
