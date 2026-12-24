@@ -294,12 +294,12 @@
     const n = demo.num_vertices;
     const minDist = minPairwiseDist(posMap);
     // Cap disk radius below 0.34 * minDist so vertex disks never overlap and edge colors remain clearly visible
-    const baseR = Math.min(nodeRadiusFor(n, isModal), Math.max(0.015, minDist * 0.34));
-    const baseW = Math.min(edgeWidthFor(n, isModal), Math.max(0.006, baseR * 0.34));
-    // Keep stroke & radius crisp when zoomed in inside modal
+    const baseR = Math.min(nodeRadiusFor(n, isModal), Math.max(0.014, minDist * 0.34));
+    const baseW = Math.min(edgeWidthFor(n, isModal), Math.max(0.005, baseR * 0.32));
+    // Keep stroke & radius razor-sharp when zoomed in via wheel or 2-finger pinch
     const zoomScale = Math.sqrt(vb.w / DEFAULT_VB.w);
-    const r = baseR * Math.max(0.45, Math.min(1.15, zoomScale));
-    const sw = baseW * Math.max(0.42, Math.min(1.15, zoomScale));
+    const r = baseR * Math.max(0.26, Math.min(1.15, zoomScale));
+    const sw = baseW * Math.max(0.22, Math.min(1.15, zoomScale));
 
     svg.innerHTML = "";
 
@@ -506,24 +506,105 @@
   }
 
   function attachInteractiveSvg(svg, getPanelKey, isModal = false) {
-    let dragMode = null; // 'node' | 'pan' | null
+    let dragMode = null; // 'node' | 'pan' | 'pinch' | null
     let draggedNodeId = null;
+    let nodeStartClient = null;
+    let nodeStartTime = 0;
+    let nodeSavedPositions = null; // Map<panelKey, {x, y}> for clean rollback if 2nd finger starts a pinch
+    let nodeSavedModified = null;  // Record<panelKey, boolean>
     let panStartClient = null;
     let panStartVB = null;
 
+    // Multi-touch state for 2-finger pinch-to-zoom & simultaneous pan
+    const activePointers = new Map(); // pointerId -> { clientX, clientY }
+    let pinchStartDist = 1;
+    let pinchStartVB = null;
+    let pinchStartMidSvg = null;
+
+    const getTwoPointers = () => {
+      const iter = activePointers.values();
+      return [iter.next().value, iter.next().value];
+    };
+
+    const startPinch = (panelKey) => {
+      // If finger #1 briefly touched a node right before finger #2 landed, roll back the tiny nudge
+      if (dragMode === "node" && draggedNodeId !== null && nodeSavedPositions) {
+        const dt = performance.now() - nodeStartTime;
+        const p1 = activePointers.values().next().value;
+        const movedPx =
+          nodeStartClient && p1
+            ? Math.hypot(p1.clientX - nodeStartClient.x, p1.clientY - nodeStartClient.y)
+            : 0;
+        if (dt < 260 || movedPx < 12) {
+          for (const [pk, saved] of nodeSavedPositions.entries()) {
+            const map = getActivePosMap(pk);
+            if (map && saved) map.set(draggedNodeId, { x: saved.x, y: saved.y });
+          }
+          if (nodeSavedModified) {
+            for (const pk of Object.keys(nodeSavedModified)) {
+              state.modified[pk] = nodeSavedModified[pk];
+            }
+          }
+          renderAllPanels();
+        }
+      }
+
+      dragMode = "pinch";
+      draggedNodeId = null;
+      nodeStartClient = null;
+      nodeSavedPositions = null;
+      nodeSavedModified = null;
+      panStartClient = null;
+      panStartVB = null;
+
+      const [p1, p2] = getTwoPointers();
+      pinchStartDist = Math.max(1, Math.hypot(p1.clientX - p2.clientX, p1.clientY - p2.clientY));
+      const vb = isModal ? state.viewBoxes.modal : state.viewBoxes[panelKey];
+      pinchStartVB = { ...vb };
+      const midX = (p1.clientX + p2.clientX) / 2;
+      const midY = (p1.clientY + p2.clientY) / 2;
+      pinchStartMidSvg = clientToSvgPoint(svg, midX, midY);
+      document.body.classList.add("is-dragging-node");
+    };
+
+    // Prevent Safari page-level pinch-zoom from hijacking 2-finger gestures over the graph
+    svg.addEventListener("gesturestart", (ev) => ev.preventDefault(), { passive: false });
+    svg.addEventListener("gesturechange", (ev) => ev.preventDefault(), { passive: false });
+
     svg.addEventListener("pointerdown", (ev) => {
-      if (ev.button !== 0 || !state.currentDemo) return;
+      if (ev.pointerType === "mouse" && ev.button !== 0) return;
+      if (!state.currentDemo) return;
       const panelKey = getPanelKey();
       if (!panelKey) return;
+
+      activePointers.set(ev.pointerId, { clientX: ev.clientX, clientY: ev.clientY });
+      try {
+        svg.setPointerCapture(ev.pointerId);
+      } catch (_) {}
+      ev.preventDefault();
+
+      if (activePointers.size === 2) {
+        startPinch(panelKey);
+        return;
+      }
+      if (activePointers.size > 2) {
+        return;
+      }
 
       const nodeGroup = ev.target.closest ? ev.target.closest(".node-group") : null;
       if (nodeGroup) {
         dragMode = "node";
         draggedNodeId = Number(nodeGroup.getAttribute("data-node-id"));
+        nodeStartClient = { x: ev.clientX, y: ev.clientY };
+        nodeStartTime = performance.now();
+        nodeSavedPositions = new Map();
+        nodeSavedModified = { ...state.modified };
+        for (const pk of ["orig", "opd", "subA", "subB"]) {
+          const cur = getActivePosMap(pk).get(draggedNodeId);
+          if (cur) nodeSavedPositions.set(pk, { x: cur.x, y: cur.y });
+        }
         nodeGroup.classList.add("dragging");
         document.body.classList.add("is-dragging-node");
-        svg.setPointerCapture(ev.pointerId);
-        ev.preventDefault();
       } else {
         // Background drag pans the canvas
         dragMode = "pan";
@@ -531,14 +612,42 @@
         const vb = isModal ? state.viewBoxes.modal : state.viewBoxes[panelKey];
         panStartVB = { ...vb };
         document.body.classList.add("is-dragging-node");
-        svg.setPointerCapture(ev.pointerId);
-        ev.preventDefault();
       }
     });
 
     svg.addEventListener("pointermove", (ev) => {
       const panelKey = getPanelKey();
       if (!panelKey || !state.currentDemo) return;
+
+      if (activePointers.has(ev.pointerId)) {
+        activePointers.set(ev.pointerId, { clientX: ev.clientX, clientY: ev.clientY });
+      }
+
+      if (dragMode === "pinch" && activePointers.size >= 2 && pinchStartVB && pinchStartMidSvg) {
+        const [p1, p2] = getTwoPointers();
+        const curDist = Math.max(1, Math.hypot(p1.clientX - p2.clientX, p1.clientY - p2.clientY));
+        const zoomRatio = pinchStartDist / curDist;
+        const aspect = pinchStartVB.h / Math.max(pinchStartVB.w, 1e-6);
+        const newW = Math.max(0.18, Math.min(8.0, pinchStartVB.w * zoomRatio));
+        const newH = newW * aspect;
+
+        const rect = svg.getBoundingClientRect();
+        const pxPerSvg = Math.min(rect.width / newW, rect.height / newH);
+        const midX = (p1.clientX + p2.clientX) / 2;
+        const midY = (p1.clientY + p2.clientY) / 2;
+        const rectCx = rect.left + rect.width / 2;
+        const rectCy = rect.top + rect.height / 2;
+
+        const targetVb = isModal ? state.viewBoxes.modal : state.viewBoxes[panelKey];
+        targetVb.w = newW;
+        targetVb.h = newH;
+        targetVb.x = pinchStartMidSvg.x - newW / 2 - (midX - rectCx) / Math.max(pxPerSvg, 1e-6);
+        targetVb.y = pinchStartMidSvg.y - newH / 2 - (midY - rectCy) / Math.max(pxPerSvg, 1e-6);
+
+        renderGraphIntoSvg(svg, panelKey, isModal);
+        updateCrossingAndResetUI(panelKey);
+        return;
+      }
 
       if (dragMode === "node" && draggedNodeId !== null) {
         const pt = clientToSvgPoint(svg, ev.clientX, ev.clientY);
@@ -574,27 +683,55 @@
         return;
       }
 
-      // Hover detection for vertex highlighting & modal inspector
-      const nodeGroup = ev.target.closest ? ev.target.closest(".node-group") : null;
-      const newHover = nodeGroup ? Number(nodeGroup.getAttribute("data-node-id")) : null;
-      if (newHover !== state.hoveredNode) {
-        state.hoveredNode = newHover;
-        renderAllPanels();
-        updateModalInspector(newHover);
+      // Hover detection for vertex highlighting & modal inspector (mouse/pen only)
+      if (ev.pointerType !== "touch") {
+        const nodeGroup = ev.target.closest ? ev.target.closest(".node-group") : null;
+        const newHover = nodeGroup ? Number(nodeGroup.getAttribute("data-node-id")) : null;
+        if (newHover !== state.hoveredNode) {
+          state.hoveredNode = newHover;
+          renderAllPanels();
+          updateModalInspector(newHover);
+        }
       }
     });
 
     const endDrag = (ev) => {
-      if (dragMode) {
-        try {
-          svg.releasePointerCapture(ev.pointerId);
-        } catch (_) {}
+      activePointers.delete(ev.pointerId);
+      try {
+        svg.releasePointerCapture(ev.pointerId);
+      } catch (_) {}
+
+      const panelKey = getPanelKey();
+      if (dragMode === "pinch") {
+        if (activePointers.size >= 2 && panelKey) {
+          startPinch(panelKey);
+          return;
+        }
+        if (activePointers.size === 1 && panelKey) {
+          // Smoothly transition from 2-finger pinch to 1-finger pan with the remaining finger
+          const rem = activePointers.values().next().value;
+          dragMode = "pan";
+          panStartClient = { x: rem.clientX, y: rem.clientY };
+          const vb = isModal ? state.viewBoxes.modal : state.viewBoxes[panelKey];
+          panStartVB = { ...vb };
+          pinchStartVB = null;
+          pinchStartMidSvg = null;
+          return;
+        }
       }
-      dragMode = null;
-      draggedNodeId = null;
-      panStartClient = null;
-      panStartVB = null;
-      document.body.classList.remove("is-dragging-node");
+
+      if (activePointers.size === 0) {
+        dragMode = null;
+        draggedNodeId = null;
+        nodeStartClient = null;
+        nodeSavedPositions = null;
+        nodeSavedModified = null;
+        panStartClient = null;
+        panStartVB = null;
+        pinchStartVB = null;
+        pinchStartMidSvg = null;
+        document.body.classList.remove("is-dragging-node");
+      }
     };
 
     svg.addEventListener("pointerup", endDrag);
@@ -607,20 +744,24 @@
       }
     });
 
-    // Wheel zoom centered at arrow cursor
+    // Wheel zoom & trackpad 2-finger pinch (browsers emit wheel with ctrlKey=true for trackpad pinch)
     svg.addEventListener(
       "wheel",
       (ev) => {
         const panelKey = getPanelKey();
         if (!panelKey || !state.currentDemo) return;
-        // Only hijack wheel inside modal OR when holding Ctrl/Meta on grid panels
+        // Hijack wheel inside modal OR during trackpad pinch / Ctrl+wheel on grid panels
         if (!isModal && !ev.ctrlKey && !ev.metaKey) return;
         ev.preventDefault();
         const vb = isModal ? state.viewBoxes.modal : state.viewBoxes[panelKey];
         const cursor = clientToSvgPoint(svg, ev.clientX, ev.clientY);
-        const factor = ev.deltaY < 0 ? 0.86 : 1.16;
-        const newW = Math.max(0.22, Math.min(8.0, vb.w * factor));
-        const newH = Math.max(0.22, Math.min(8.0, vb.h * factor));
+        const factor = ev.ctrlKey
+          ? Math.max(0.72, Math.min(1.38, Math.exp(ev.deltaY * 0.01)))
+          : ev.deltaY < 0
+          ? 0.86
+          : 1.16;
+        const newW = Math.max(0.18, Math.min(8.0, vb.w * factor));
+        const newH = Math.max(0.18, Math.min(8.0, vb.h * factor));
         const rx = (cursor.x - vb.x) / vb.w;
         const ry = (cursor.y - vb.y) / vb.h;
         vb.x = cursor.x - rx * newW;
@@ -694,8 +835,8 @@
     const vb = state.viewBoxes.modal;
     const cx = vb.x + vb.w / 2;
     const cy = vb.y + vb.h / 2;
-    vb.w = Math.max(0.22, Math.min(8.0, vb.w * factor));
-    vb.h = Math.max(0.22, Math.min(8.0, vb.h * factor));
+    vb.w = Math.max(0.18, Math.min(8.0, vb.w * factor));
+    vb.h = Math.max(0.18, Math.min(8.0, vb.h * factor));
     vb.x = cx - vb.w / 2;
     vb.y = cy - vb.h / 2;
     renderAllPanels();

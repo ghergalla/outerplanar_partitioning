@@ -1726,7 +1726,7 @@
     return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
   }
 
-  function maximizeMinVertexDistanceJS(posMap, triangles, lockedSet = null, hullCycle = null, rounds = 40) {
+  function maximizeMinVertexDistanceJS(posMap, triangles, lockedSet = null, hullCycle = null, rounds = 35) {
     if (posMap.size <= 3 || !triangles || triangles.length === 0) {
       return normalizePositionsJS(posMap);
     }
@@ -1791,7 +1791,7 @@
       if (!lockedIdx.has(i) && incTris[i].length > 0) movable.push(i);
     }
     if (movable.length === 0) return normalizePositionsJS(posMap);
-    const maxR2 = (maxR * 1.18) * (maxR * 1.18);
+    const maxR2 = (maxR * 1.32) * (maxR * 1.32);
     const areaEps = 1e-7;
 
     function isValid(i, px, py) {
@@ -1811,7 +1811,7 @@
       return true;
     }
 
-    function vertexScore(i, px, py) {
+    function vertexMetrics(i, px, py) {
       let d1sq = Infinity, d2sq = Infinity;
       for (let j = 0; j < n; j++) {
         if (j === i) continue;
@@ -1822,14 +1822,68 @@
       }
       const d1 = Math.sqrt(d1sq);
       const d2 = Math.sqrt(d2sq);
-      let minEdgeClr = Infinity;
+
+      let minSin = 1.0;
+      let minAlt = Infinity;
       const tris = incTris[i];
       for (let t = 0; t < tris.length; t++) {
         const u = tris[t][0], w = tris[t][1];
-        const ed = pointToSegDist(px, py, xs[u], ys[u], xs[w], ys[w]);
-        if (ed < minEdgeClr) minEdgeClr = ed;
+        const ux = xs[u], uy = ys[u], wx = xs[w], wy = ys[w];
+        const area2 = (ux - px) * (wy - py) - (uy - py) * (wx - px);
+        if (area2 <= 0) return [0, -1e9];
+        const lu = Math.hypot(ux - px, uy - py);
+        const lw = Math.hypot(wx - px, wy - py);
+        const lc = Math.hypot(wx - ux, wy - uy);
+        const denom = Math.max(lu * lw, lw * lc, lc * lu, 1e-18);
+        const s = area2 / denom;
+        if (s < minSin) minSin = s;
+        const alt = area2 / Math.max(lu, lw, lc, 1e-18);
+        if (alt < minAlt) minAlt = alt;
       }
-      return [d1, d1 + 0.14 * Math.min(minEdgeClr, d1) + 0.06 * d2];
+
+      const bottleneck = Math.min(d1, 1.35 * minAlt, 0.45 * minSin);
+      const comp = bottleneck + 0.22 * d1 + 0.28 * minAlt + 0.18 * minSin + 0.03 * d2;
+      return [bottleneck, comp];
+    }
+
+    function maxFeasibleStep(i, ox, oy, dx, dy, cap) {
+      let tLim = cap;
+      const tris = incTris[i];
+      for (let t = 0; t < tris.length; t++) {
+        const u = tris[t][0], w = tris[t][1];
+        const ux = xs[u], uy = ys[u], wx = xs[w], wy = ys[w];
+        const area2 = (ux - ox) * (wy - oy) - (uy - oy) * (wx - ox);
+        const slope = (uy - wy) * dx + (wx - ux) * dy;
+        if (slope < -1e-15) {
+          const tHit = (area2 - areaEps) / (-slope);
+          if (tHit < tLim) {
+            tLim = tHit;
+            if (tLim <= 0) return 0;
+          }
+        }
+      }
+      const hi = hullInfo.get(i);
+      if (hi) {
+        const [p2, p1, n1, n2] = hi;
+        const p1x = xs[p1], p1y = ys[p1], p2x = xs[p2], p2y = ys[p2];
+        const n1x = xs[n1], n1y = ys[n1], n2x = xs[n2], n2y = ys[n2];
+        const vals = [
+          [(ox - p1x) * (n1y - p1y) - (oy - p1y) * (n1x - p1x), dx * (n1y - p1y) - dy * (n1x - p1x)],
+          [(p1x - p2x) * (oy - p2y) - (p1y - p2y) * (ox - p2x), (p1x - p2x) * dy - (p1y - p2y) * dx],
+          [(n1x - ox) * (n2y - oy) - (n1y - oy) * (n2x - ox), (n1y - n2y) * dx + (n2x - n1x) * dy],
+        ];
+        for (let k = 0; k < 3; k++) {
+          const sl = vals[k][1];
+          if (sl < -1e-15) {
+            const tHit = (vals[k][0] - areaEps) / (-sl);
+            if (tHit < tLim) {
+              tLim = tHit;
+              if (tLim <= 0) return 0;
+            }
+          }
+        }
+      }
+      return Math.max(0, tLim);
     }
 
     const compass = Array.from({ length: 8 }, (_, k) => [
@@ -1837,9 +1891,9 @@
       Math.sin((k * Math.PI) / 4),
     ]);
 
-    function optimizeVertex(i, globalMinD) {
+    function optimizeVertex(i, globalMinB) {
       const ox = xs[i], oy = ys[i];
-      const [origD1, initS] = vertexScore(i, ox, oy);
+      const [origB, initS] = vertexMetrics(i, ox, oy);
       let bestS = initS, bestX = ox, bestY = oy;
 
       const nb = nbrs[i];
@@ -1869,27 +1923,73 @@
       const rn = Math.hypot(rx, ry);
       if (rn > 1e-12) { rx /= rn; ry /= rn; }
 
+      // Exact sliver-escape normals & smooth weighted escape gradient across incident triangles.
+      // grad_p area2(p, u, w) = (uy - wy, wx - ux) points perpendicularly AWAY from opposite edge uw.
+      let worstS = 2.0, worstAlt = Infinity;
+      let escSinX = 0, escSinY = 0, escAltX = 0, escAltY = 0;
+      let gradX = 0, gradY = 0;
+      const tris = incTris[i];
+      for (let t = 0; t < tris.length; t++) {
+        const u = tris[t][0], w = tris[t][1];
+        const ux = xs[u], uy = ys[u], wx = xs[w], wy = ys[w];
+        const area2 = (ux - ox) * (wy - oy) - (uy - oy) * (wx - ox);
+        const lu = Math.hypot(ux - ox, uy - oy);
+        const lw = Math.hypot(wx - ox, wy - oy);
+        const lc = Math.hypot(wx - ux, wy - uy);
+        const s = area2 / Math.max(lu * lw, lw * lc, lc * lu, 1e-18);
+        const alt = area2 / Math.max(lu, lw, lc, 1e-18);
+        const nxV = uy - wy, nyV = wx - ux;
+        const nl = Math.hypot(nxV, nyV);
+        if (nl > 1e-12) {
+          const nxU = nxV / nl, nyU = nyV / nl;
+          const wt = 1.0 / (s * s + 1e-4) + 0.5 / (alt * alt + 1e-4);
+          gradX += wt * nxU;
+          gradY += wt * nyU;
+          if (s < worstS) { worstS = s; escSinX = nxU; escSinY = nyU; }
+          if (alt < worstAlt) { worstAlt = alt; escAltX = nxU; escAltY = nyU; }
+        }
+      }
+      const gn = Math.hypot(gradX, gradY);
+      if (gn > 1e-12) { gradX /= gn; gradY /= gn; }
+
       const cands = [
         [cx, cy],
         [0.5 * (ox + cx), 0.5 * (oy + cy)],
         [0.25 * ox + 0.75 * cx, 0.25 * oy + 0.75 * cy],
       ];
-      for (const mult of [0.75, 0.40, 0.18, 0.06]) {
-        const step = localR * mult;
-        cands.push([ox + awayX * step, oy + awayY * step]);
-        if (rn > 1e-12) cands.push([ox + rx * step, oy + ry * step]);
-      }
-      for (const mult of [0.45, 0.16]) {
-        const step = localR * mult;
-        for (let k = 0; k < 8; k++) cands.push([ox + compass[k][0] * step, oy + compass[k][1] * step]);
+
+      const dirs = [[awayX, awayY]];
+      if (rn > 1e-12) dirs.push([rx, ry]);
+      if (gn > 1e-12) dirs.push([gradX, gradY]);
+      if (escSinX !== 0 || escSinY !== 0) dirs.push([escSinX, escSinY]);
+      if ((escAltX !== 0 || escAltY !== 0) && (Math.abs(escAltX - escSinX) > 1e-3 || Math.abs(escAltY - escSinY) > 1e-3)) {
+        dirs.push([escAltX, escAltY]);
       }
 
-      const floorD1 = Math.min(origD1, globalMinD);
+      const cap = localR * 1.25;
+      for (let d = 0; d < dirs.length; d++) {
+        const dxU = dirs[d][0], dyU = dirs[d][1];
+        const tmax = maxFeasibleStep(i, ox, oy, dxU, dyU, cap);
+        if (tmax > 1e-7) {
+          cands.push([ox + dxU * (tmax * 0.20), oy + dyU * (tmax * 0.20)]);
+          cands.push([ox + dxU * (tmax * 0.48), oy + dyU * (tmax * 0.48)]);
+          cands.push([ox + dxU * (tmax * 0.78), oy + dyU * (tmax * 0.78)]);
+        }
+      }
+      for (let k = 0; k < 8; k++) {
+        const dxU = compass[k][0], dyU = compass[k][1];
+        const tmax = maxFeasibleStep(i, ox, oy, dxU, dyU, cap);
+        if (tmax > 1e-7) {
+          cands.push([ox + dxU * (tmax * 0.45), oy + dyU * (tmax * 0.45)]);
+        }
+      }
+
+      const floorB = Math.min(origB, globalMinB);
       for (let c = 0; c < cands.length; c++) {
         const px = cands[c][0], py = cands[c][1];
         if (!isValid(i, px, py)) continue;
-        const [candD1, sc] = vertexScore(i, px, py);
-        if (candD1 < floorD1 - 1e-9) continue;
+        const [candB, sc] = vertexMetrics(i, px, py);
+        if (candB < floorB - 1e-9) continue;
         if (sc > bestS + 1e-7) { bestS = sc; bestX = px; bestY = py; }
       }
       xs[i] = bestX;
@@ -1901,12 +2001,12 @@
       let gmin = Infinity;
       for (let m = 0; m < movable.length; m++) {
         const idx = movable[m];
-        const [d1] = vertexScore(idx, xs[idx], ys[idx]);
-        if (d1 < gmin) gmin = d1;
-        scored.push([d1, idx]);
+        const [b] = vertexMetrics(idx, xs[idx], ys[idx]);
+        if (b < gmin) gmin = b;
+        scored.push([b, idx]);
       }
       scored.sort((a, b) => a[0] - b[0]);
-      const topK = Math.min(8, scored.length);
+      const topK = Math.min(10, scored.length);
       for (let k = 0; k < topK; k++) optimizeVertex(scored[k][1], gmin);
       for (let k = 0; k < scored.length; k++) optimizeVertex(scored[k][1], gmin);
     }
@@ -1915,7 +2015,7 @@
     for (let i = 0; i < n; i++) rawRes.set(verts[i], [xs[i], ys[i]]);
     const normRes = normalizePositionsJS(rawRes);
     const normBase = normalizePositionsJS(posMap);
-    return minVertexDistanceJS(normRes) >= minVertexDistanceJS(normBase) ? normRes : normBase;
+    return minVertexDistanceJS(normRes) >= 0.85 * minVertexDistanceJS(normBase) ? normRes : normBase;
   }
 
   function tutteLayoutJS(T, areaBoostIters = 3, optimizeSpacing = true) {
@@ -1986,7 +2086,7 @@
 
     if (optimizeSpacing) {
       const ccwTris = orientedInnerFaces(T);
-      const relaxed = maximizeMinVertexDistanceJS(pos, ccwTris, outerSet, null, 45);
+      const relaxed = maximizeMinVertexDistanceJS(pos, ccwTris, outerSet, null, 35);
       if (countEdgeCrossings(edges, relaxed) === 0) return relaxed;
     }
     return normalizePositionsJS(pos);

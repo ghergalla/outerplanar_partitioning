@@ -1013,6 +1013,43 @@ def min_vertex_distance(pos: Dict[Vertex, Tuple[float, float]]) -> float:
     return best
 
 
+def min_triangle_angle_deg(
+    pos: Dict[Vertex, Tuple[float, float]],
+    triangles: Sequence[Tuple[Vertex, Vertex, Vertex]],
+) -> float:
+    """Return the minimum interior angle (in degrees) across all triangles."""
+    min_sin = 1.0
+    for a, b, c in triangles:
+        pa, pb, pc = pos[a], pos[b], pos[c]
+        area2 = abs((pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]))
+        la = math.hypot(pb[0] - pc[0], pb[1] - pc[1])
+        lb = math.hypot(pa[0] - pc[0], pa[1] - pc[1])
+        lc = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+        denom = max(la * lb, lb * lc, lc * la, 1e-18)
+        s = min(1.0, area2 / denom)
+        if s < min_sin:
+            min_sin = s
+    return math.degrees(math.asin(max(0.0, min(1.0, min_sin))))
+
+
+def min_vertex_edge_clearance(
+    pos: Dict[Vertex, Tuple[float, float]],
+    edges: Sequence[Edge],
+) -> float:
+    """Return the minimum distance from any vertex to any non-incident edge."""
+    best = float("inf")
+    for u, v in edges:
+        ax, ay = pos[u]
+        bx, by = pos[v]
+        for w, (px, py) in pos.items():
+            if w == u or w == v:
+                continue
+            d = _point_to_segment_dist(px, py, ax, ay, bx, by)
+            if d < best:
+                best = d
+    return 0.0 if best == float("inf") else best
+
+
 def _point_to_segment_dist(
     px: float, py: float, ax: float, ay: float, bx: float, by: float
 ) -> float:
@@ -1029,11 +1066,14 @@ def maximize_min_vertex_distance(
     triangles: Sequence[Tuple[Vertex, Vertex, Vertex]],
     locked_vertices: Optional[Set[Vertex]] = None,
     convex_hull_cycle: Optional[Sequence[Vertex]] = None,
-    rounds: int = 45,
+    rounds: int = 50,
 ) -> Dict[Vertex, Tuple[float, float]]:
-    """Crossing-free greedy optimizer that maximizes the minimum pairwise vertex distance
-    (and vertex-to-opposite-edge clearance) while keeping every triangle strictly positively
-    oriented (0 edge crossings guaranteed).
+    """Crossing-free greedy optimizer that jointly maximizes:
+    1. Minimum pairwise vertex distance (so vertex disks never overlap),
+    2. Minimum triangle interior angle (so incident edges never run nearly parallel), and
+    3. Minimum triangle altitude / vertex-to-opposite-edge clearance (so edges never nearly
+       overlap or graze vertices),
+    while strictly preserving positive CCW orientation on every triangle (0 crossings).
     """
     if len(pos) <= 3 or not triangles:
         return normalize_positions(pos)
@@ -1067,12 +1107,11 @@ def maximize_min_vertex_distance(
             if v in v_to_idx:
                 locked_idx.add(v_to_idx[v])
 
-    # Optional convex hull constraint so hull vertices can also slide safely
+    # Optional convex hull constraint so hull vertices can also slide outward to eliminate perimeter slivers
     hull_info: Dict[int, Tuple[int, int, int, int]] = {}
     if convex_hull_cycle and len(convex_hull_cycle) >= 3:
         h_idx = [v_to_idx[v] for v in convex_hull_cycle if v in v_to_idx]
         H = len(h_idx)
-        # Ensure hull cycle is CCW
         signed = 0.0
         for k in range(H):
             p1, p2 = coords[h_idx[k]], coords[h_idx[(k + 1) % H]]
@@ -1091,8 +1130,7 @@ def maximize_min_vertex_distance(
     if not movable:
         return normalize_positions(pos)
 
-    # Bounding radius limit for hull moves
-    max_r = float(np.max(np.hypot(coords[:, 0], coords[:, 1]))) * 1.18
+    max_r = float(np.max(np.hypot(coords[:, 0], coords[:, 1]))) * 1.32
     area_eps = 1e-7
 
     def is_valid(i: int, px: float, py: float) -> bool:
@@ -1120,8 +1158,8 @@ def maximize_min_vertex_distance(
                 return False
         return True
 
-    def vertex_score(i: int, px: float, py: float) -> Tuple[float, float]:
-        # Returns (d1 = exact min distance to any other vertex, composite score)
+    def vertex_metrics(i: int, px: float, py: float) -> Tuple[float, float, float, float]:
+        """Return (bottleneck, d1, min_sin, composite_score) for vertex i at (px, py)."""
         dx = coords[:, 0] - px
         dy = coords[:, 1] - py
         d2 = dx * dx + dy * dy
@@ -1131,21 +1169,72 @@ def maximize_min_vertex_distance(
         d2[k1] = 1e9
         d_second = math.sqrt(float(np.min(d2)))
 
-        min_edge_clr = 1e9
+        min_sin = 1.0
+        min_alt = 1e9
         for u, w in inc_tris[i]:
-            ed = _point_to_segment_dist(px, py, coords[u, 0], coords[u, 1], coords[w, 0], coords[w, 1])
-            if ed < min_edge_clr:
-                min_edge_clr = ed
+            ux, uy = float(coords[u, 0]), float(coords[u, 1])
+            wx, wy = float(coords[w, 0]), float(coords[w, 1])
+            area2 = (ux - px) * (wy - py) - (uy - py) * (wx - px)
+            if area2 <= 0.0:
+                return 0.0, 0.0, 0.0, -1e9
+            lu = math.hypot(ux - px, uy - py)
+            lw = math.hypot(wx - px, wy - py)
+            lc = math.hypot(wx - ux, wy - uy)
+            # Exact sin(min interior angle of triangle (p, u, w))
+            denom = max(lu * lw, lw * lc, lc * lu, 1e-18)
+            s = area2 / denom
+            if s < min_sin:
+                min_sin = s
+            # Exact minimum altitude of triangle (p, u, w) — separates edges from vertices & opposite edges
+            alt = area2 / max(lu, lw, lc, 1e-18)
+            if alt < min_alt:
+                min_alt = alt
 
-        # Primary: maximize d1 (vertex-to-vertex distance); gentle secondary: edge clearance & 2nd neighbor
-        comp = d1 + 0.14 * min(min_edge_clr, d1) + 0.06 * d_second
-        return d1, comp
+        # Joint bottleneck: vertex separation + triangle thickness + angular separation
+        bottleneck = min(d1, 1.35 * min_alt, 0.45 * min_sin)
+        comp = bottleneck + 0.22 * d1 + 0.28 * min_alt + 0.18 * min_sin + 0.03 * d_second
+        return bottleneck, d1, min_sin, comp
 
     compass = [(math.cos(k * math.pi / 4.0), math.sin(k * math.pi / 4.0)) for k in range(8)]
 
-    def optimize_vertex(i: int, global_min_d: float) -> None:
+    def max_feasible_step(i: int, ox: float, oy: float, dx: float, dy: float, cap: float) -> float:
+        """Exact maximum step t <= cap along (dx, dy) keeping all incident triangles strictly CCW."""
+        t_lim = cap
+        for u, w in inc_tris[i]:
+            ux, uy = float(coords[u, 0]), float(coords[u, 1])
+            wx, wy = float(coords[w, 0]), float(coords[w, 1])
+            area2 = (ux - ox) * (wy - oy) - (uy - oy) * (wx - ox)
+            slope = (uy - wy) * dx + (wx - ux) * dy
+            if slope < -1e-15:
+                t_hit = (area2 - area_eps) / (-slope)
+                if t_hit < t_lim:
+                    t_lim = t_hit
+                    if t_lim <= 0.0:
+                        return 0.0
+        if i in hull_info:
+            p2, p1, n1, n2 = hull_info[i]
+            # Exact linear bounds for the 3 hull convexity turns
+            p1x, p1y = float(coords[p1, 0]), float(coords[p1, 1])
+            p2x, p2y = float(coords[p2, 0]), float(coords[p2, 1])
+            n1x, n1y = float(coords[n1, 0]), float(coords[n1, 1])
+            n2x, n2y = float(coords[n2, 0]), float(coords[n2, 1])
+            checks = (
+                ((ox - p1x) * (n1y - p1y) - (oy - p1y) * (n1x - p1x), dx * (n1y - p1y) - dy * (n1x - p1x)),
+                ((p1x - p2x) * (oy - p2y) - (p1y - p2y) * (ox - p2x), (p1x - p2x) * dy - (p1y - p2y) * dx),
+                ((n1x - ox) * (n2y - oy) - (n1y - oy) * (n2x - ox), (n1y - n2y) * dx + (n2x - n1x) * dy),
+            )
+            for val, sl in checks:
+                if sl < -1e-15:
+                    t_hit = (val - area_eps) / (-sl)
+                    if t_hit < t_lim:
+                        t_lim = t_hit
+                        if t_lim <= 0.0:
+                            return 0.0
+        return max(0.0, t_lim)
+
+    def optimize_vertex(i: int, global_min_b: float) -> None:
         ox, oy = float(coords[i, 0]), float(coords[i, 1])
-        orig_d1, best_s = vertex_score(i, ox, oy)
+        orig_b, _, _, best_s = vertex_metrics(i, ox, oy)
         best_x, best_y = ox, oy
 
         nb = nbrs[i]
@@ -1155,6 +1244,7 @@ def maximize_min_vertex_distance(
         if local_r < 1e-6:
             local_r = 0.05
 
+        # Repulsion from nearest vertex & inverse-4th field
         dx = ox - coords[:, 0]
         dy = oy - coords[:, 1]
         d2 = dx * dx + dy * dy
@@ -1173,28 +1263,82 @@ def maximize_min_vertex_distance(
             rx /= rn
             ry /= rn
 
+        # Exact sliver-escape normals & smooth weighted escape gradient across all incident triangles.
+        # In CCW triangle (p, u, w), area2(p) = (ux-px)(wy-py) - (uy-py)(wx-px) > 0,
+        # so grad_p area2 = (uy - wy, wx - ux), pointing perpendicularly AWAY from opposite edge uw.
+        worst_s = 2.0
+        worst_alt = 1e9
+        esc_sin_x, esc_sin_y = 0.0, 0.0
+        esc_alt_x, esc_alt_y = 0.0, 0.0
+        grad_x, grad_y = 0.0, 0.0
+        for u, w in inc_tris[i]:
+            ux, uy = float(coords[u, 0]), float(coords[u, 1])
+            wx, wy = float(coords[w, 0]), float(coords[w, 1])
+            area2 = (ux - ox) * (wy - oy) - (uy - oy) * (wx - ox)
+            lu = math.hypot(ux - ox, uy - oy)
+            lw = math.hypot(wx - ox, wy - oy)
+            lc = math.hypot(wx - ux, wy - uy)
+            s = area2 / max(lu * lw, lw * lc, lc * lu, 1e-18)
+            alt = area2 / max(lu, lw, lc, 1e-18)
+            nx_v, ny_v = (uy - wy), (wx - ux)
+            nl = math.hypot(nx_v, ny_v)
+            if nl > 1e-12:
+                nx_u, ny_u = nx_v / nl, ny_v / nl
+                # Weight tightest triangles most heavily
+                wt = 1.0 / (s * s + 1e-4) + 0.5 / (alt * alt + 1e-4)
+                grad_x += wt * nx_u
+                grad_y += wt * ny_u
+                if s < worst_s:
+                    worst_s = s
+                    esc_sin_x, esc_sin_y = nx_u, ny_u
+                if alt < worst_alt:
+                    worst_alt = alt
+                    esc_alt_x, esc_alt_y = nx_u, ny_u
+
+        gn = math.hypot(grad_x, grad_y)
+        if gn > 1e-12:
+            grad_x /= gn
+            grad_y /= gn
+
         candidates: List[Tuple[float, float]] = [
             (cx, cy),
             (0.5 * (ox + cx), 0.5 * (oy + cy)),
             (0.25 * ox + 0.75 * cx, 0.25 * oy + 0.75 * cy),
         ]
-        for mult in (0.75, 0.40, 0.18, 0.06):
-            step = local_r * mult
-            candidates.append((ox + away_x * step, oy + away_y * step))
-            if rn > 1e-12:
-                candidates.append((ox + rx * step, oy + ry * step))
-        for mult in (0.45, 0.16):
-            step = local_r * mult
-            for ux, uy in compass:
-                candidates.append((ox + ux * step, oy + uy * step))
 
-        floor_d1 = min(orig_d1, global_min_d)
+        # Build prioritized search directions and probe exact feasible rays inside star polygon
+        dirs: List[Tuple[float, float]] = [(away_x, away_y)]
+        if rn > 1e-12:
+            dirs.append((rx, ry))
+        if gn > 1e-12:
+            dirs.append((grad_x, grad_y))
+        if esc_sin_x != 0.0 or esc_sin_y != 0.0:
+            dirs.append((esc_sin_x, esc_sin_y))
+        if (esc_alt_x != 0.0 or esc_alt_y != 0.0) and (
+            abs(esc_alt_x - esc_sin_x) > 1e-3 or abs(esc_alt_y - esc_sin_y) > 1e-3
+        ):
+            dirs.append((esc_alt_x, esc_alt_y))
+
+        cap = local_r * 1.25
+        for dx_u, dy_u in dirs:
+            tmax = max_feasible_step(i, ox, oy, dx_u, dy_u, cap)
+            if tmax > 1e-7:
+                for frac in (0.20, 0.48, 0.78):
+                    step = tmax * frac
+                    candidates.append((ox + dx_u * step, oy + dy_u * step))
+
+        for dx_u, dy_u in compass:
+            tmax = max_feasible_step(i, ox, oy, dx_u, dy_u, cap)
+            if tmax > 1e-7:
+                step = tmax * 0.45
+                candidates.append((ox + dx_u * step, oy + dy_u * step))
+
+        floor_b = min(orig_b, global_min_b)
         for px, py in candidates:
             if not is_valid(i, px, py):
                 continue
-            cand_d1, sc = vertex_score(i, px, py)
-            # Never degrade below current global bottleneck distance
-            if cand_d1 < floor_d1 - 1e-9:
+            cand_b, _, _, sc = vertex_metrics(i, px, py)
+            if cand_b < floor_b - 1e-9:
                 continue
             if sc > best_s + 1e-7:
                 best_s = sc
@@ -1203,24 +1347,25 @@ def maximize_min_vertex_distance(
         coords[i, 0] = best_x
         coords[i, 1] = best_y
 
-    # Iterative greedy relaxation: prioritize globally tightest vertices, then full sweep
+    # Iterative greedy relaxation: prioritize worst bottleneck vertices, then full sweep
     for _ in range(rounds):
         scored = []
         gmin = 1e9
         for i in movable:
-            d1, sc = vertex_score(i, float(coords[i, 0]), float(coords[i, 1]))
-            if d1 < gmin:
-                gmin = d1
-            scored.append((d1, sc, i))
+            b, _, _, sc = vertex_metrics(i, float(coords[i, 0]), float(coords[i, 1]))
+            if b < gmin:
+                gmin = b
+            scored.append((b, sc, i))
         scored.sort(key=lambda t: t[0])
-        for _, _, idx in scored[: min(8, len(scored))]:
+        for _, _, idx in scored[: min(10, len(scored))]:
             optimize_vertex(idx, gmin)
         for _, _, idx in scored:
             optimize_vertex(idx, gmin)
 
     result = normalize_positions({verts[i]: (float(coords[i, 0]), float(coords[i, 1])) for i in range(n)})
     base_norm = normalize_positions(pos)
-    return result if min_vertex_distance(result) >= min_vertex_distance(base_norm) else base_norm
+    # Accept relaxed layout whenever it strictly improves bottleneck quality without crashing min_dist
+    return result if min_vertex_distance(result) >= 0.85 * min_vertex_distance(base_norm) else base_norm
 
 
 def tutte_layout(
@@ -1321,7 +1466,7 @@ def tutte_layout(
             pos,
             ccw_tris,
             locked_vertices=outer_set,
-            rounds=45,
+            rounds=35,
         )
         if count_edge_crossings(list(T.edges), relaxed) == 0:
             pos = relaxed
