@@ -957,6 +957,14 @@
     if (state.liveBackend) {
       badge.textContent = "Live Python API";
       badge.className = "status-chip ok";
+    } else if (window.OPDEngine) {
+      badge.textContent = "In-Browser JS Engine ✓";
+      badge.className = "status-chip ok";
+      document.getElementById("custom-offline-notice").style.display = "none";
+      document.getElementById("adv-offline-notice").style.display = "none";
+      document.getElementById("btn-generate").disabled = false;
+      document.getElementById("btn-decompose-custom").disabled = false;
+      document.getElementById("btn-run-adv").disabled = false;
     } else {
       badge.textContent = "Static Offline Mode";
       badge.className = "status-chip";
@@ -1152,42 +1160,70 @@
       return data;
     }
 
-    // Live Generate button
+    const nextFrame = () => new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Live Generate button (Python API if available, otherwise client-side JS engine)
     document.getElementById("btn-generate").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-generate");
       const status = document.getElementById("gen-status");
+      btn.disabled = true;
       status.textContent = "Generating & running Gonçalves OPD…";
       try {
-        const data = await postJson("/api/generate", {
+        const params = {
           family: document.getElementById("gen-family").value,
           distribution: document.getElementById("gen-dist").value,
           n: Number(document.getElementById("gen-n").value),
           seed: Number(document.getElementById("gen-seed").value),
           bounding_triangle: document.getElementById("gen-bbox").checked,
-        });
-        status.textContent = "Done!";
+        };
+        let data;
+        if (state.liveBackend) {
+          data = await postJson("/api/generate", params);
+        } else if (window.OPDEngine) {
+          await nextFrame();
+          data = window.OPDEngine.generate(params);
+        } else {
+          throw new Error("Neither Python API nor JS engine available.");
+        }
+        status.textContent = "Verified OPD ✓";
         addOrReplaceDemoAndOpen(data);
       } catch (err) {
         status.textContent = `Error: ${err.message}`;
+      } finally {
+        btn.disabled = false;
       }
     });
 
-    // Live Custom Decompose button
+    // Live Custom Decompose button (Python API if available, otherwise client-side JS engine)
     document.getElementById("btn-decompose-custom").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-decompose-custom");
       const status = document.getElementById("custom-status");
+      btn.disabled = true;
       status.textContent = "Checking planarity & decomposing…";
       try {
         const parsed = parseEdgeSpec(document.getElementById("custom-edges").value);
-        const data = await postJson("/api/decompose", {
+        const params = {
           name: document.getElementById("custom-name").value || "Custom Planar Graph",
           edges: parsed.edges,
           nodes: parsed.nodes,
           pos: parsed.pos,
           audit: document.getElementById("custom-audit").checked,
-        });
+        };
+        let data;
+        if (state.liveBackend) {
+          data = await postJson("/api/decompose", params);
+        } else if (window.OPDEngine) {
+          await nextFrame();
+          data = window.OPDEngine.decompose(params);
+        } else {
+          throw new Error("Neither Python API nor JS engine available.");
+        }
         status.textContent = "Verified OPD ✓";
         addOrReplaceDemoAndOpen(data);
       } catch (err) {
         status.textContent = `Error: ${err.message}`;
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -1203,20 +1239,36 @@
       }
     });
 
-    // Live Adversarial Run button
+    // Live Adversarial Run button (Python API if available, otherwise client-side JS engine)
     document.getElementById("btn-run-adv").addEventListener("click", async () => {
       const btn = document.getElementById("btn-run-adv");
       const status = document.getElementById("adv-run-status");
       btn.disabled = true;
-      status.textContent = "Running adversarial mutations up to 60 nodes…";
+      const iters = Number(document.getElementById("adv-iters").value);
+      const maxNodes = Number(document.getElementById("adv-max-nodes").value);
+      const seed = Number(document.getElementById("adv-seed").value);
+      status.textContent = `Running ${iters} adversarial iterations (up to ${maxNodes} nodes)…`;
       try {
-        const data = await postJson("/api/adversarial/run", {
-          iterations: Number(document.getElementById("adv-iters").value),
-          min_nodes: 12,
-          max_nodes: Number(document.getElementById("adv-max-nodes").value),
-          seed: Number(document.getElementById("adv-seed").value),
-          audit_interval: Number(document.getElementById("adv-audit-every").value),
-        });
+        let data;
+        if (state.liveBackend) {
+          data = await postJson("/api/adversarial/run", {
+            iterations: iters,
+            min_nodes: 12,
+            max_nodes: maxNodes,
+            seed,
+            audit_interval: Number(document.getElementById("adv-audit-every").value),
+          });
+        } else if (window.OPDEngine) {
+          await nextFrame();
+          data = window.OPDEngine.runAdversarial({
+            iterations: iters,
+            minNodes: 12,
+            maxNodes,
+            seed,
+          });
+        } else {
+          throw new Error("Neither Python API nor JS engine available.");
+        }
         renderAdversarialSummary(data.summary);
         if (data.champion_demo) {
           const idx = state.demos.findIndex((d) => d.id === data.champion_demo.id);
