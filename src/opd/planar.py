@@ -979,10 +979,255 @@ def count_edge_crossings(
     return crossings
 
 
+def normalize_positions(
+    pos: Dict[Vertex, Tuple[float, float]],
+    half_span: float = 0.93,
+) -> Dict[Vertex, Tuple[float, float]]:
+    """Center bounding box at origin and scale uniformly into [-half_span, half_span]."""
+    if not pos:
+        return {}
+    xs = [p[0] for p in pos.values()]
+    ys = [p[1] for p in pos.values()]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span = max(max_x - min_x, max_y - min_y, 1e-9)
+    cx = 0.5 * (min_x + max_x)
+    cy = 0.5 * (min_y + max_y)
+    scale = (2.0 * half_span) / span
+    return {v: ((p[0] - cx) * scale, (p[1] - cy) * scale) for v, p in pos.items()}
+
+
+def min_vertex_distance(pos: Dict[Vertex, Tuple[float, float]]) -> float:
+    """Return the minimum Euclidean distance between any two distinct vertices."""
+    pts = list(pos.values())
+    n = len(pts)
+    if n < 2:
+        return 0.0
+    best = float("inf")
+    for i in range(n):
+        x1, y1 = pts[i]
+        for j in range(i + 1, n):
+            d = math.hypot(x1 - pts[j][0], y1 - pts[j][1])
+            if d < best:
+                best = d
+    return best
+
+
+def _point_to_segment_dist(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> float:
+    vx, vy = bx - ax, by - ay
+    l2 = vx * vx + vy * vy
+    if l2 <= 1e-18:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / l2))
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+
+def maximize_min_vertex_distance(
+    pos: Dict[Vertex, Tuple[float, float]],
+    triangles: Sequence[Tuple[Vertex, Vertex, Vertex]],
+    locked_vertices: Optional[Set[Vertex]] = None,
+    convex_hull_cycle: Optional[Sequence[Vertex]] = None,
+    rounds: int = 45,
+) -> Dict[Vertex, Tuple[float, float]]:
+    """Crossing-free greedy optimizer that maximizes the minimum pairwise vertex distance
+    (and vertex-to-opposite-edge clearance) while keeping every triangle strictly positively
+    oriented (0 edge crossings guaranteed).
+    """
+    if len(pos) <= 3 or not triangles:
+        return normalize_positions(pos)
+
+    verts = list(pos.keys())
+    v_to_idx = {v: i for i, v in enumerate(verts)}
+    n = len(verts)
+    coords = np.array([[pos[v][0], pos[v][1]] for v in verts], dtype=np.float64)
+
+    # Orient all triangles CCW according to initial crossing-free positions
+    inc_tris: List[List[Tuple[int, int]]] = [[] for _ in range(n)]
+    nbr_sets: List[Set[int]] = [set() for _ in range(n)]
+    for a, b, c in triangles:
+        ia, ib, ic = v_to_idx[a], v_to_idx[b], v_to_idx[c]
+        area2 = (coords[ib, 0] - coords[ia, 0]) * (coords[ic, 1] - coords[ia, 1]) - (
+            coords[ib, 1] - coords[ia, 1]
+        ) * (coords[ic, 0] - coords[ia, 0])
+        if area2 < 0:
+            ib, ic = ic, ib
+        inc_tris[ia].append((ib, ic))
+        inc_tris[ib].append((ic, ia))
+        inc_tris[ic].append((ia, ib))
+        nbr_sets[ia].update((ib, ic))
+        nbr_sets[ib].update((ia, ic))
+        nbr_sets[ic].update((ia, ib))
+    nbrs = [list(s) for s in nbr_sets]
+
+    locked_idx: Set[int] = set()
+    if locked_vertices:
+        for v in locked_vertices:
+            if v in v_to_idx:
+                locked_idx.add(v_to_idx[v])
+
+    # Optional convex hull constraint so hull vertices can also slide safely
+    hull_info: Dict[int, Tuple[int, int, int, int]] = {}
+    if convex_hull_cycle and len(convex_hull_cycle) >= 3:
+        h_idx = [v_to_idx[v] for v in convex_hull_cycle if v in v_to_idx]
+        H = len(h_idx)
+        # Ensure hull cycle is CCW
+        signed = 0.0
+        for k in range(H):
+            p1, p2 = coords[h_idx[k]], coords[h_idx[(k + 1) % H]]
+            signed += p1[0] * p2[1] - p2[0] * p1[1]
+        if signed < 0:
+            h_idx.reverse()
+        for k in range(H):
+            hull_info[h_idx[k]] = (
+                h_idx[(k - 2) % H],
+                h_idx[(k - 1) % H],
+                h_idx[(k + 1) % H],
+                h_idx[(k + 2) % H],
+            )
+
+    movable = [i for i in range(n) if i not in locked_idx and len(inc_tris[i]) > 0]
+    if not movable:
+        return normalize_positions(pos)
+
+    # Bounding radius limit for hull moves
+    max_r = float(np.max(np.hypot(coords[:, 0], coords[:, 1]))) * 1.18
+    area_eps = 1e-7
+
+    def is_valid(i: int, px: float, py: float) -> bool:
+        for u, w in inc_tris[i]:
+            ux, uy = coords[u, 0], coords[u, 1]
+            wx, wy = coords[w, 0], coords[w, 1]
+            if (ux - px) * (wy - py) - (uy - py) * (wx - px) <= area_eps:
+                return False
+        if i in hull_info:
+            if px * px + py * py > max_r * max_r:
+                return False
+            p2, p1, n1, n2 = hull_info[i]
+            # Keep hull strictly convex around i
+            if (px - coords[p1, 0]) * (coords[n1, 1] - coords[p1, 1]) - (
+                py - coords[p1, 1]
+            ) * (coords[n1, 0] - coords[p1, 0]) <= area_eps:
+                return False
+            if (coords[p1, 0] - coords[p2, 0]) * (py - coords[p2, 1]) - (
+                coords[p1, 1] - coords[p2, 1]
+            ) * (px - coords[p2, 0]) <= area_eps:
+                return False
+            if (coords[n1, 0] - px) * (coords[n2, 1] - py) - (
+                coords[n1, 1] - py
+            ) * (coords[n2, 0] - px) <= area_eps:
+                return False
+        return True
+
+    def vertex_score(i: int, px: float, py: float) -> Tuple[float, float]:
+        # Returns (d1 = exact min distance to any other vertex, composite score)
+        dx = coords[:, 0] - px
+        dy = coords[:, 1] - py
+        d2 = dx * dx + dy * dy
+        d2[i] = 1e9
+        k1 = int(np.argmin(d2))
+        d1 = math.sqrt(float(d2[k1]))
+        d2[k1] = 1e9
+        d_second = math.sqrt(float(np.min(d2)))
+
+        min_edge_clr = 1e9
+        for u, w in inc_tris[i]:
+            ed = _point_to_segment_dist(px, py, coords[u, 0], coords[u, 1], coords[w, 0], coords[w, 1])
+            if ed < min_edge_clr:
+                min_edge_clr = ed
+
+        # Primary: maximize d1 (vertex-to-vertex distance); gentle secondary: edge clearance & 2nd neighbor
+        comp = d1 + 0.14 * min(min_edge_clr, d1) + 0.06 * d_second
+        return d1, comp
+
+    compass = [(math.cos(k * math.pi / 4.0), math.sin(k * math.pi / 4.0)) for k in range(8)]
+
+    def optimize_vertex(i: int, global_min_d: float) -> None:
+        ox, oy = float(coords[i, 0]), float(coords[i, 1])
+        orig_d1, best_s = vertex_score(i, ox, oy)
+        best_x, best_y = ox, oy
+
+        nb = nbrs[i]
+        cx = float(np.mean(coords[nb, 0]))
+        cy = float(np.mean(coords[nb, 1]))
+        local_r = float(np.max(np.hypot(coords[nb, 0] - ox, coords[nb, 1] - oy)))
+        if local_r < 1e-6:
+            local_r = 0.05
+
+        dx = ox - coords[:, 0]
+        dy = oy - coords[:, 1]
+        d2 = dx * dx + dy * dy
+        d2[i] = 1e9
+        nearest = int(np.argmin(d2))
+        nd = math.sqrt(float(d2[nearest])) + 1e-9
+        away_x = (ox - float(coords[nearest, 0])) / nd
+        away_y = (oy - float(coords[nearest, 1])) / nd
+
+        inv4 = 1.0 / (d2 * d2 + 1e-9)
+        inv4[i] = 0.0
+        rx = float(np.dot(dx, inv4))
+        ry = float(np.dot(dy, inv4))
+        rn = math.hypot(rx, ry)
+        if rn > 1e-12:
+            rx /= rn
+            ry /= rn
+
+        candidates: List[Tuple[float, float]] = [
+            (cx, cy),
+            (0.5 * (ox + cx), 0.5 * (oy + cy)),
+            (0.25 * ox + 0.75 * cx, 0.25 * oy + 0.75 * cy),
+        ]
+        for mult in (0.75, 0.40, 0.18, 0.06):
+            step = local_r * mult
+            candidates.append((ox + away_x * step, oy + away_y * step))
+            if rn > 1e-12:
+                candidates.append((ox + rx * step, oy + ry * step))
+        for mult in (0.45, 0.16):
+            step = local_r * mult
+            for ux, uy in compass:
+                candidates.append((ox + ux * step, oy + uy * step))
+
+        floor_d1 = min(orig_d1, global_min_d)
+        for px, py in candidates:
+            if not is_valid(i, px, py):
+                continue
+            cand_d1, sc = vertex_score(i, px, py)
+            # Never degrade below current global bottleneck distance
+            if cand_d1 < floor_d1 - 1e-9:
+                continue
+            if sc > best_s + 1e-7:
+                best_s = sc
+                best_x, best_y = px, py
+
+        coords[i, 0] = best_x
+        coords[i, 1] = best_y
+
+    # Iterative greedy relaxation: prioritize globally tightest vertices, then full sweep
+    for _ in range(rounds):
+        scored = []
+        gmin = 1e9
+        for i in movable:
+            d1, sc = vertex_score(i, float(coords[i, 0]), float(coords[i, 1]))
+            if d1 < gmin:
+                gmin = d1
+            scored.append((d1, sc, i))
+        scored.sort(key=lambda t: t[0])
+        for _, _, idx in scored[: min(8, len(scored))]:
+            optimize_vertex(idx, gmin)
+        for _, _, idx in scored:
+            optimize_vertex(idx, gmin)
+
+    result = normalize_positions({verts[i]: (float(coords[i, 0]), float(coords[i, 1])) for i in range(n)})
+    base_norm = normalize_positions(pos)
+    return result if min_vertex_distance(result) >= min_vertex_distance(base_norm) else base_norm
+
+
 def tutte_layout(
     T: PlanarTriangulation,
     radius: float = 1.0,
     area_boost_iters: int = 3,
+    optimize_spacing: bool = True,
 ) -> Dict[Vertex, Tuple[float, float]]:
     """Compute a guaranteed crossing-free straight-line planar embedding of triangulation T.
 
@@ -991,9 +1236,8 @@ def tutte_layout(
     combination of its neighbors produces a strictly convex, zero-crossing straight-line
     planar drawing.
 
-    `area_boost_iters` optionally runs a few positive-weight reweighting iterations that
-    gently expand cramped inner faces (e.g., deep separating 3-cycles) while strictly
-    preserving Tutte's convexity/crossing-free guarantee!
+    When `optimize_spacing=True`, applies crossing-free greedy max-min vertex spacing
+    relaxation so disks do not overlap and edge colors remain clearly visible.
     """
     oa, ob, oc = T.outer_face
     outer = [oa, ob, oc]
@@ -1007,7 +1251,7 @@ def tutte_layout(
 
     interior = sorted([v for v in T.vertices if v not in outer_set], key=_vsort_key)
     if not interior:
-        return fixed_pos
+        return normalize_positions(fixed_pos)
 
     idx_map = {v: i for i, v in enumerate(interior)}
     k = len(interior)
@@ -1043,7 +1287,6 @@ def tutte_layout(
 
     # Optional positive-weight refinement to give cramped inner regions breathing room
     for _ in range(area_boost_iters):
-        # Compute inverse-length clamped weights (still strictly positive -> Tutte holds!)
         new_weights: Dict[Edge, float] = {}
         lengths = []
         for u, v in T.edges:
@@ -1053,7 +1296,6 @@ def tutte_layout(
         med = float(np.median(lengths)) if lengths else 1.0
         for u, v in T.edges:
             d = math.hypot(pos[u][0] - pos[v][0], pos[u][1] - pos[v][1])
-            # Shorter edges get slightly lower spring pull so cramped clusters expand outward
             ratio = max(0.2, min(4.0, (d / max(med, 1e-6)) ** 0.35))
             new_weights[canon_edge(u, v)] = ratio
         weights = new_weights
@@ -1062,5 +1304,30 @@ def tutte_layout(
             pos = candidate
         else:
             break
+
+    if optimize_spacing:
+        # Collect oriented CCW inner triangles of T
+        ccw_tris: List[Tuple[Vertex, Vertex, Vertex]] = []
+        seen_f: Set[Tuple[Vertex, Vertex, Vertex]] = set()
+        for u, nbrs in T.adj.items():
+            for v in nbrs:
+                w = T.inner_face_left_of(u, v)
+                if w is not None:
+                    fk = canon_face(u, v, w)
+                    if fk not in seen_f:
+                        seen_f.add(fk)
+                        ccw_tris.append((u, v, w))
+        relaxed = maximize_min_vertex_distance(
+            pos,
+            ccw_tris,
+            locked_vertices=outer_set,
+            rounds=45,
+        )
+        if count_edge_crossings(list(T.edges), relaxed) == 0:
+            pos = relaxed
+        else:
+            pos = normalize_positions(pos)
+    else:
+        pos = normalize_positions(pos)
 
     return pos

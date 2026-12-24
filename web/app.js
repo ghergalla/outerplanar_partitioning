@@ -270,6 +270,19 @@
     return isModal ? 0.009 : 0.0115;
   }
 
+  function minPairwiseDist(posMap) {
+    const pts = Array.from(posMap.values());
+    let best = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const x1 = pts[i].x, y1 = pts[i].y;
+      for (let j = i + 1; j < pts.length; j++) {
+        const d = Math.hypot(x1 - pts[j].x, y1 - pts[j].y);
+        if (d < best) best = d;
+      }
+    }
+    return best === Infinity ? 1.0 : best;
+  }
+
   function renderGraphIntoSvg(svg, panelKey, isModal = false) {
     const demo = state.currentDemo;
     if (!demo) return;
@@ -279,8 +292,10 @@
 
     const posMap = getActivePosMap(panelKey);
     const n = demo.num_vertices;
-    const baseR = nodeRadiusFor(n, isModal);
-    const baseW = edgeWidthFor(n, isModal);
+    const minDist = minPairwiseDist(posMap);
+    // Cap disk radius below 0.34 * minDist so vertex disks never overlap and edge colors remain clearly visible
+    const baseR = Math.min(nodeRadiusFor(n, isModal), Math.max(0.015, minDist * 0.34));
+    const baseW = Math.min(edgeWidthFor(n, isModal), Math.max(0.006, baseR * 0.34));
     // Keep stroke & radius crisp when zoomed in inside modal
     const zoomScale = Math.sqrt(vb.w / DEFAULT_VB.w);
     const r = baseR * Math.max(0.45, Math.min(1.15, zoomScale));

@@ -24,6 +24,8 @@ from .planar import (
     Vertex,
     canon_edge,
     count_edge_crossings,
+    maximize_min_vertex_distance,
+    normalize_positions,
     triangulate_planar_graph,
     tutte_layout,
 )
@@ -162,19 +164,45 @@ def delaunay_graph(
     tri = Delaunay(pts)
     G = nx.Graph()
     G.add_nodes_from(range(len(pts)))
+    tri_list: List[Tuple[int, int, int]] = []
     for simplex in tri.simplices:
         a, b, c = int(simplex[0]), int(simplex[1]), int(simplex[2])
+        tri_list.append((a, b, c))
         G.add_edge(a, b)
         G.add_edge(b, c)
         G.add_edge(c, a)
 
-    # Normalize final coordinates to [-1, 1]
-    min_xy = pts.min(axis=0)
-    max_xy = pts.max(axis=0)
-    span = float(max(max_xy[0] - min_xy[0], max_xy[1] - min_xy[1], 1e-6))
-    mid = 0.5 * (min_xy + max_xy)
-    norm_pts = (pts - mid) * (1.8 / span)
-    pos = {i: (float(norm_pts[i, 0]), float(norm_pts[i, 1])) for i in range(len(pts))}
+    # Extract ordered convex hull cycle from tri.convex_hull edges
+    hull_adj: Dict[int, List[int]] = {}
+    for u, v in tri.convex_hull:
+        iu, iv = int(u), int(v)
+        hull_adj.setdefault(iu, []).append(iv)
+        hull_adj.setdefault(iv, []).append(iu)
+    hull_cycle: List[int] = []
+    if hull_adj:
+        start = next(iter(hull_adj))
+        hull_cycle = [start]
+        prev = None
+        cur = start
+        while True:
+            nxt = next((w for w in hull_adj[cur] if w != prev), None)
+            if nxt is None or nxt == start:
+                break
+            hull_cycle.append(nxt)
+            prev, cur = cur, nxt
+
+    pos = normalize_positions({i: (float(pts[i, 0]), float(pts[i, 1])) for i in range(len(pts))})
+    # Greedily maximize minimum pairwise vertex distance while keeping all Delaunay triangles
+    # strictly CCW and the outer hull strictly convex (0 crossings guaranteed)
+    relaxed = maximize_min_vertex_distance(
+        pos,
+        tri_list,
+        locked_vertices=set(hull_cycle) if bounding_triangle else None,
+        convex_hull_cycle=None if bounding_triangle else hull_cycle,
+        rounds=40,
+    )
+    if count_edge_crossings(list(G.edges()), relaxed) == 0:
+        pos = relaxed
 
     return PlanarGraphSpec(
         name=f"Delaunay ({distribution}, n={n})",

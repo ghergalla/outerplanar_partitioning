@@ -1687,7 +1687,238 @@
     return M.map((row) => row[n]);
   }
 
-  function tutteLayoutJS(T, areaBoostIters = 3) {
+  function normalizePositionsJS(posMap, halfSpan = 0.93) {
+    if (!posMap || posMap.size === 0) return new Map();
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const [x, y] of posMap.values()) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    const span = Math.max(maxX - minX, maxY - minY, 1e-9);
+    const cx = 0.5 * (minX + maxX);
+    const cy = 0.5 * (minY + maxY);
+    const scale = (2.0 * halfSpan) / span;
+    const out = new Map();
+    for (const [v, p] of posMap.entries()) {
+      out.set(v, [(p[0] - cx) * scale, (p[1] - cy) * scale]);
+    }
+    return out;
+  }
+
+  function minVertexDistanceJS(posMap) {
+    const pts = Array.from(posMap.values());
+    let best = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const x1 = pts[i][0], y1 = pts[i][1];
+      for (let j = i + 1; j < pts.length; j++) {
+        const d = Math.hypot(x1 - pts[j][0], y1 - pts[j][1]);
+        if (d < best) best = d;
+      }
+    }
+    return best === Infinity ? 0 : best;
+  }
+
+  function pointToSegDist(px, py, ax, ay, bx, by) {
+    const vx = bx - ax, vy = by - ay;
+    const l2 = vx * vx + vy * vy;
+    if (l2 <= 1e-18) return Math.hypot(px - ax, py - ay);
+    const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / l2));
+    return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+  }
+
+  function maximizeMinVertexDistanceJS(posMap, triangles, lockedSet = null, hullCycle = null, rounds = 40) {
+    if (posMap.size <= 3 || !triangles || triangles.length === 0) {
+      return normalizePositionsJS(posMap);
+    }
+    const verts = Array.from(posMap.keys());
+    const n = verts.length;
+    const vToIdx = new Map(verts.map((v, i) => [v, i]));
+    const xs = new Float64Array(n);
+    const ys = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const p = posMap.get(verts[i]);
+      xs[i] = p[0];
+      ys[i] = p[1];
+    }
+
+    const incTris = Array.from({ length: n }, () => []);
+    const nbrSets = Array.from({ length: n }, () => new Set());
+    for (const [a, b, c] of triangles) {
+      const ia = vToIdx.get(a);
+      let ib = vToIdx.get(b), ic = vToIdx.get(c);
+      if (ia === undefined || ib === undefined || ic === undefined) continue;
+      const area2 = (xs[ib] - xs[ia]) * (ys[ic] - ys[ia]) - (ys[ib] - ys[ia]) * (xs[ic] - xs[ia]);
+      if (area2 < 0) { const t = ib; ib = ic; ic = t; }
+      incTris[ia].push([ib, ic]);
+      incTris[ib].push([ic, ia]);
+      incTris[ic].push([ia, ib]);
+      nbrSets[ia].add(ib); nbrSets[ia].add(ic);
+      nbrSets[ib].add(ia); nbrSets[ib].add(ic);
+      nbrSets[ic].add(ia); nbrSets[ic].add(ib);
+    }
+    const nbrs = nbrSets.map((s) => Array.from(s));
+
+    const lockedIdx = new Set();
+    if (lockedSet) {
+      for (const v of lockedSet) if (vToIdx.has(v)) lockedIdx.add(vToIdx.get(v));
+    }
+
+    const hullInfo = new Map();
+    if (hullCycle && hullCycle.length >= 3) {
+      const hIdx = hullCycle.map((v) => vToIdx.get(v)).filter((i) => i !== undefined);
+      const H = hIdx.length;
+      let signed = 0;
+      for (let k = 0; k < H; k++) {
+        const i1 = hIdx[k], i2 = hIdx[(k + 1) % H];
+        signed += xs[i1] * ys[i2] - xs[i2] * ys[i1];
+      }
+      if (signed < 0) hIdx.reverse();
+      for (let k = 0; k < H; k++) {
+        hullInfo.set(hIdx[k], [
+          hIdx[(k - 2 + H) % H],
+          hIdx[(k - 1 + H) % H],
+          hIdx[(k + 1) % H],
+          hIdx[(k + 2) % H],
+        ]);
+      }
+    }
+
+    const movable = [];
+    let maxR = 0;
+    for (let i = 0; i < n; i++) {
+      const r = Math.hypot(xs[i], ys[i]);
+      if (r > maxR) maxR = r;
+      if (!lockedIdx.has(i) && incTris[i].length > 0) movable.push(i);
+    }
+    if (movable.length === 0) return normalizePositionsJS(posMap);
+    const maxR2 = (maxR * 1.18) * (maxR * 1.18);
+    const areaEps = 1e-7;
+
+    function isValid(i, px, py) {
+      const tris = incTris[i];
+      for (let t = 0; t < tris.length; t++) {
+        const u = tris[t][0], w = tris[t][1];
+        if ((xs[u] - px) * (ys[w] - py) - (ys[u] - py) * (xs[w] - px) <= areaEps) return false;
+      }
+      const hi = hullInfo.get(i);
+      if (hi) {
+        if (px * px + py * py > maxR2) return false;
+        const [p2, p1, n1, n2] = hi;
+        if ((px - xs[p1]) * (ys[n1] - ys[p1]) - (py - ys[p1]) * (xs[n1] - xs[p1]) <= areaEps) return false;
+        if ((xs[p1] - xs[p2]) * (py - ys[p2]) - (ys[p1] - ys[p2]) * (px - xs[p2]) <= areaEps) return false;
+        if ((xs[n1] - px) * (ys[n2] - py) - (ys[n1] - py) * (xs[n2] - px) <= areaEps) return false;
+      }
+      return true;
+    }
+
+    function vertexScore(i, px, py) {
+      let d1sq = Infinity, d2sq = Infinity;
+      for (let j = 0; j < n; j++) {
+        if (j === i) continue;
+        const dx = xs[j] - px, dy = ys[j] - py;
+        const ds = dx * dx + dy * dy;
+        if (ds < d1sq) { d2sq = d1sq; d1sq = ds; }
+        else if (ds < d2sq) { d2sq = ds; }
+      }
+      const d1 = Math.sqrt(d1sq);
+      const d2 = Math.sqrt(d2sq);
+      let minEdgeClr = Infinity;
+      const tris = incTris[i];
+      for (let t = 0; t < tris.length; t++) {
+        const u = tris[t][0], w = tris[t][1];
+        const ed = pointToSegDist(px, py, xs[u], ys[u], xs[w], ys[w]);
+        if (ed < minEdgeClr) minEdgeClr = ed;
+      }
+      return [d1, d1 + 0.14 * Math.min(minEdgeClr, d1) + 0.06 * d2];
+    }
+
+    const compass = Array.from({ length: 8 }, (_, k) => [
+      Math.cos((k * Math.PI) / 4),
+      Math.sin((k * Math.PI) / 4),
+    ]);
+
+    function optimizeVertex(i, globalMinD) {
+      const ox = xs[i], oy = ys[i];
+      const [origD1, initS] = vertexScore(i, ox, oy);
+      let bestS = initS, bestX = ox, bestY = oy;
+
+      const nb = nbrs[i];
+      let cx = 0, cy = 0, localR = 0;
+      for (let k = 0; k < nb.length; k++) {
+        const u = nb[k];
+        cx += xs[u]; cy += ys[u];
+        const d = Math.hypot(xs[u] - ox, ys[u] - oy);
+        if (d > localR) localR = d;
+      }
+      cx /= nb.length; cy /= nb.length;
+      if (localR < 1e-6) localR = 0.05;
+
+      let nearIdx = -1, nearD2 = Infinity;
+      let rx = 0, ry = 0;
+      for (let j = 0; j < n; j++) {
+        if (j === i) continue;
+        const dx = ox - xs[j], dy = oy - ys[j];
+        const d2 = dx * dx + dy * dy;
+        if (d2 < nearD2) { nearD2 = d2; nearIdx = j; }
+        const w = 1.0 / (d2 * d2 + 1e-9);
+        rx += dx * w; ry += dy * w;
+      }
+      const nd = Math.sqrt(nearD2) + 1e-9;
+      const awayX = (ox - xs[nearIdx]) / nd;
+      const awayY = (oy - ys[nearIdx]) / nd;
+      const rn = Math.hypot(rx, ry);
+      if (rn > 1e-12) { rx /= rn; ry /= rn; }
+
+      const cands = [
+        [cx, cy],
+        [0.5 * (ox + cx), 0.5 * (oy + cy)],
+        [0.25 * ox + 0.75 * cx, 0.25 * oy + 0.75 * cy],
+      ];
+      for (const mult of [0.75, 0.40, 0.18, 0.06]) {
+        const step = localR * mult;
+        cands.push([ox + awayX * step, oy + awayY * step]);
+        if (rn > 1e-12) cands.push([ox + rx * step, oy + ry * step]);
+      }
+      for (const mult of [0.45, 0.16]) {
+        const step = localR * mult;
+        for (let k = 0; k < 8; k++) cands.push([ox + compass[k][0] * step, oy + compass[k][1] * step]);
+      }
+
+      const floorD1 = Math.min(origD1, globalMinD);
+      for (let c = 0; c < cands.length; c++) {
+        const px = cands[c][0], py = cands[c][1];
+        if (!isValid(i, px, py)) continue;
+        const [candD1, sc] = vertexScore(i, px, py);
+        if (candD1 < floorD1 - 1e-9) continue;
+        if (sc > bestS + 1e-7) { bestS = sc; bestX = px; bestY = py; }
+      }
+      xs[i] = bestX;
+      ys[i] = bestY;
+    }
+
+    for (let r = 0; r < rounds; r++) {
+      const scored = [];
+      let gmin = Infinity;
+      for (let m = 0; m < movable.length; m++) {
+        const idx = movable[m];
+        const [d1] = vertexScore(idx, xs[idx], ys[idx]);
+        if (d1 < gmin) gmin = d1;
+        scored.push([d1, idx]);
+      }
+      scored.sort((a, b) => a[0] - b[0]);
+      const topK = Math.min(8, scored.length);
+      for (let k = 0; k < topK; k++) optimizeVertex(scored[k][1], gmin);
+      for (let k = 0; k < scored.length; k++) optimizeVertex(scored[k][1], gmin);
+    }
+
+    const rawRes = new Map();
+    for (let i = 0; i < n; i++) rawRes.set(verts[i], [xs[i], ys[i]]);
+    const normRes = normalizePositionsJS(rawRes);
+    const normBase = normalizePositionsJS(posMap);
+    return minVertexDistanceJS(normRes) >= minVertexDistanceJS(normBase) ? normRes : normBase;
+  }
+
+  function tutteLayoutJS(T, areaBoostIters = 3, optimizeSpacing = true) {
     const outer = T.outerFace;
     const outerSet = new Set(outer);
     const angles = [Math.PI / 2, Math.PI / 2 + (2 * Math.PI) / 3, Math.PI / 2 + (4 * Math.PI) / 3];
@@ -1696,7 +1927,7 @@
       fixed.set(outer[k], [Math.cos(angles[k]), Math.sin(angles[k])]);
     }
     const interior = T.vertices.filter((v) => !outerSet.has(v)).sort((a, b) => a - b);
-    if (interior.length === 0) return fixed;
+    if (interior.length === 0) return normalizePositionsJS(fixed);
 
     const idxMap = new Map(interior.map((v, i) => [v, i]));
     const k = interior.length;
@@ -1752,7 +1983,13 @@
       if (countEdgeCrossings(edges, cand) === 0) pos = cand;
       else break;
     }
-    return pos;
+
+    if (optimizeSpacing) {
+      const ccwTris = orientedInnerFaces(T);
+      const relaxed = maximizeMinVertexDistanceJS(pos, ccwTris, outerSet, null, 45);
+      if (countEdgeCrossings(edges, relaxed) === 0) return relaxed;
+    }
+    return normalizePositionsJS(pos);
   }
 
   // ------------------------------------------------------------------------
@@ -1995,20 +2232,56 @@
     }
     pts = pts.map(([x, y]) => [x + rng.normal(0, 1e-4), y + rng.normal(0, 1e-4)]);
 
-    const { edges } = bowyerWatsonDelaunay(pts);
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (const [x, y] of pts) {
-      if (x < minX) minX = x; if (x > maxX) maxX = x;
-      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    const { triangles, edges } = bowyerWatsonDelaunay(pts);
+    // Find convex hull boundary edges (edges appearing in only 1 Delaunay triangle)
+    const triEdgeCount = new Map();
+    for (const [a, b, c] of triangles) {
+      for (const [u, v] of [[a, b], [b, c], [c, a]]) {
+        const k = edgeKey(u, v);
+        triEdgeCount.set(k, (triEdgeCount.get(k) || 0) + 1);
+      }
     }
-    const span = Math.max(maxX - minX, maxY - minY, 1e-6);
-    const mx = 0.5 * (minX + maxX), my = 0.5 * (minY + maxY);
-    const posMap = new Map();
+    const hullAdj = new Map();
+    for (const [k, cnt] of triEdgeCount.entries()) {
+      if (cnt === 1) {
+        const [u, v] = parseEdgeKey(k);
+        if (!hullAdj.has(u)) hullAdj.set(u, []);
+        if (!hullAdj.has(v)) hullAdj.set(v, []);
+        hullAdj.get(u).push(v);
+        hullAdj.get(v).push(u);
+      }
+    }
+    const hullCycle = [];
+    if (hullAdj.size > 0) {
+      const start = hullAdj.keys().next().value;
+      hullCycle.push(start);
+      let prev = null, cur = start;
+      while (true) {
+        const nxt = hullAdj.get(cur).find((w) => w !== prev);
+        if (nxt === undefined || nxt === start) break;
+        hullCycle.push(nxt);
+        prev = cur; cur = nxt;
+      }
+    }
+
+    const rawPos = new Map();
     const nodes = [];
     for (let i = 0; i < pts.length; i++) {
       nodes.push(i);
-      posMap.set(i, [((pts[i][0] - mx) * 1.8) / span, ((pts[i][1] - my) * 1.8) / span]);
+      rawPos.set(i, [pts[i][0], pts[i][1]]);
     }
+    let posMap = normalizePositionsJS(rawPos);
+    const relaxed = maximizeMinVertexDistanceJS(
+      posMap,
+      triangles,
+      boundingTriangle ? new Set(hullCycle) : null,
+      boundingTriangle ? null : hullCycle,
+      40
+    );
+    if (countEdgeCrossings(edges, relaxed) === 0) {
+      posMap = relaxed;
+    }
+
     return {
       id: `js_delaunay_${distribution}_${n}_${seed}`,
       name: `Delaunay (${distribution}, n=${pts.length})`,
